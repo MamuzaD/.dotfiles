@@ -366,7 +366,18 @@ fzf_default_opts=(
 rexhosts prefetch "$REXIONIZER_TMP" </dev/null &>/dev/null &
 
 if [[ $# -eq 1 ]]; then
-  selected="$(eval echo "$1")"
+  # a path (absolute, ~-prefixed, or an existing dir) starts there; anything
+  # else is a session name started in the current directory
+  expanded_arg="$(eval echo "$1")"
+  if [[ "$expanded_arg" == /* || "$1" == "~"* ]]; then
+    selected="$expanded_arg"
+  elif [[ -d "$expanded_arg" ]]; then
+    selected="$(cd "$expanded_arg" && pwd)"
+  else
+    selected_name="$(tr . _ <<<"$1")"
+    selected="$PWD"
+    local_only=1 # $PWD is this machine's: no other host to wait for or ask
+  fi
 else
   # opens on this machine's sessions; the first load swaps in every host's
   selected=$(
@@ -383,8 +394,10 @@ if [[ -z $selected ]]; then
   exit 0
 fi
 
-wait_for "$REXIONIZER_TMP/sessions" 8
-load_shared
+if [[ -z "${local_only:-}" ]]; then
+  wait_for "$REXIONIZER_TMP/sessions" 8
+  load_shared
+fi
 # pickers after this one (start on, del, client) show the full listing's header
 for i in "${!fzf_default_opts[@]}"; do
   [[ "${fzf_default_opts[i]}" == --header=* ]] &&
@@ -436,13 +449,17 @@ if [[ "$selected" =~ ^\[REX\]\ (.*)\ \([0-9]+\)$ ]]; then
 fi
 
 selected="${selected/#\~/$HOME}"
-selected_name=$(basename "$selected" | tr . _)
+selected_name="${selected_name:-$(basename "$selected" | tr . _)}"
 
 if [[ "$TS_ZOXIDE_RANKING" != "0" ]] && [[ -d "$selected" ]] && command -v zoxide &>/dev/null; then
   zoxide add -- "$selected" &>/dev/null
 fi
 
-pick_server "$selected" || exit 0
+if [[ -n "${local_only:-}" ]]; then
+  server=$LOCAL_SERVER path=$selected
+else
+  pick_server "$selected" || exit 0
+fi
 
 if [[ "$server" == "$LOCAL_SERVER" ]]; then
   sid=$(session_id_for "$selected_name")
