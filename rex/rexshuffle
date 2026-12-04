@@ -1,41 +1,108 @@
 #!/usr/bin/env bash
-# rexshuffle: rex port of tmux-window-swapper
-# swap or reorder the current tab within the same session
+# rexshuffle: rex port of tmux-window-swapper + tmux-window-mover
+# move the current tab within its session, or send it to another one (--send)
+# tab switches between the two
 
-# a block ID works anywhere a session goes
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
 if [[ -z $REX_BLOCK ]]; then
   echo "Must be run inside a rex session."
   exit 1
 fi
 
-view=$(rex api call -s "$REX_BLOCK" session.view)
-current_window_id=$(jq -r .active_window_id <<< "$view")
-total_windows=$(jq '.windows | length' <<< "$view")
+# block title, "user@host:~/dir" -> "~/dir"
+title() {
+  local t
+  t=$(rex block call -s "${2:-$REX_BLOCK}" -b "$1" title 2>/dev/null | jq -r '.title // empty')
+  t=${t/#$HOME/\~}
+  [[ "$t" =~ ^[^@\ ]+@[^:\ ]+:(.+)$ ]] && t=${BASH_REMATCH[1]}
+  printf '%s' "${t:-shell}"
+}
 
-if [[ "$total_windows" -le 1 ]]; then
-  echo "window-swapper: no other tabs"
-  sleep 1
-  exit 0
-fi
+# index<TAB>window_id<TAB>block per tab (the tiled block, not this popup)
+tab_blocks() {
+  jq -r '.windows | to_entries[] | .value as $w | (.key + 1) as $i
+    | ([$w.layers[]? | select(.kind == "tiled") | .blocks[]?.block_id]) as $t
+    | "\($i)\t\($w.window_id)\t\(if ($t | index($w.focused_block_id)) then $w.focused_block_id else ($t[0] // $w.focused_block_id) end)"'
+}
 
-# window_id<TAB>index<TAB>title
-windows=$(
-  jq -r '.windows | to_entries[] | "\(.value.window_id)\t\(.key + 1)\t\(.value.focused_block_id)"' <<< "$view" |
-    while IFS=$'\t' read -r wid idx bid; do
-      title=$(rex block call -b "$bid" title 2>/dev/null | jq -r .title)
-      printf '%s\t%s\t%s\n' "$wid" "$idx" "${title/#$HOME/\~}"
-    done
-)
+# "N  title" per tab in a session
+session_tabs() {
+  rex api call -s "$1" session.view 2>/dev/null | tab_blocks |
+    while IFS=$'\t' read -r idx _ bid; do printf '%s  %s\n' "$idx" "$(title "$bid" "$1")"; done
+}
 
-current=$(awk -F '\t' -v w="$current_window_id" '$1 == w' <<< "$windows")
-current_window_index=$(cut -f2 <<< "$current")
-current_window=$(cut -f3 <<< "$current")
+load_state() {
+  view=$(rex api call -s "$REX_BLOCK" session.view)
+  current_session=$(jq -r .session_id <<<"$view")
+  current_label=$(jq -r .label <<<"$view")
+  current_window_id=$(jq -r .active_window_id <<<"$view")
+  total_windows=$(jq '.windows | length' <<<"$view")
+  tabs=$(tab_blocks <<<"$view")
+  current=$(awk -F '\t' -v w="$current_window_id" '$2 == w' <<<"$tabs")
+  current_index=$(cut -f1 <<<"$current")
+  current_title=$(title "$(cut -f3 <<<"$current")")
+}
+
+c_reset=$'\033[0m'
+c_dim=$'\033[38;2;86;95;137m'
+
+# rows: mode<TAB>target<TAB>preview arg<TAB>display
+list() {
+  if [[ $1 == move ]]; then
+    awk -F '\t' -v w="$current_window_id" '$2 != w' <<<"$tabs" |
+      while IFS=$'\t' read -r idx _ bid; do
+        printf 'move\t%s\t%s\t%s%s%s  %s\n' "$idx" "$bid" "$c_dim" "$idx" "$c_reset" "$(title "$bid")"
+      done
+  else
+    # skip rexhosts probe sessions
+    rex ls --json 2>/dev/null |
+      jq -r --arg cur "$current_session" '.sessions[] | select(.session_id != $cur and (.label | startswith("rexhosts-probe") | not)) | "send\t\(.session_id)\t\(.session_id)\t\(.label)"'
+  fi
+}
+
+header() {
+  if [[ $1 == move ]]; then
+    printf 'Move %s  %s  to the position of:\n%sTab: send to another session instead%s' "$current_index" "$current_title" "$c_dim" "$c_reset"
+  else
+    printf 'Send %s  %s  (from %s) to session:\n%sTab: move within %s instead%s' "$current_index" "$current_title" "$current_label" "$c_dim" "$current_label" "$c_reset"
+  fi
+}
+
+# fzf hooks
+case $1 in
+  --preview)
+    if [[ $2 == move ]]; then
+      rex capture -s "$REX_BLOCK" -b "$3" --format vt --trim 2>/dev/null | tr -d '\r' | tail -n "${FZF_PREVIEW_LINES:-40}"
+    else
+      session_tabs "$3"
+    fi
+    exit 0
+    ;;
+  --list)
+    load_state
+    list "$2"
+    exit 0
+    ;;
+  --toggle) # border label = current list
+    load_state
+    to=send
+    [[ "$FZF_BORDER_LABEL" == *send* ]] && to=move
+    printf 'reload(%s --list %s)+change-border-label( %s tab )+first+change-header:%s' "$SELF" "$to" "$to" "$(header "$to")"
+    exit 0
+    ;;
+esac
+
+load_state
+mode=move
+[[ "$1" == "--send" || "$total_windows" -le 1 ]] && mode=send
 
 fzf_opts=(
+  --ansi
   --bind "ctrl-j:down,ctrl-k:up"
   --color "info:#7AA2f7,prompt:#7AA2f7,spinner:#7AA2f7,header:#7AA2f7,pointer:#7AA2f7,preview-bg:#1b2538"
   --border=rounded
-  --border-label=" rexshuffle "
+  --border-label=" $mode tab "
   --border-label-pos=0
   --padding=1
   --reverse
@@ -44,39 +111,41 @@ fzf_opts=(
   --margin=1,1
   --height=100%
   --delimiter=$'\t'
-  --with-nth='{2}  {3}'
-  --nth=1..
-  --header="From: [$current_window_index] $current_window | Tabs: $total_windows"
+  --with-nth=4..
+  --preview-window='right,55%'
 )
 
-selected=$(awk -F '\t' -v w="$current_window_id" '$1 != w' <<< "$windows" | fzf "${fzf_opts[@]}")
-[[ -z "$selected" ]] && exit 0
-
-selected_window_id=$(cut -f1 <<< "$selected")
-selected_window_index=$(cut -f2 <<< "$selected")
-selected_window_name=$(cut -f3 <<< "$selected")
-
-action=$(
-  printf '%s\n' \
-    $'swap\tSwap the two tabs' \
-    $'move\tMove to this position and shift the tabs in between' |
-    fzf "${fzf_opts[@]}" \
-      --with-nth=2.. \
-      --header="[$current_window_index] $current_window → [$selected_window_index] $selected_window_name"
-)
-
-# rex window move takes a 1-based --index. moving cur to sel's slot shifts the tabs
-# in between, which is "move"; moving sel back to cur's old slot then makes it a swap
-move_to() {
-  rex window move -s "$REX_BLOCK" "$1" --index "$2" >/dev/null
+# show the moved tab in the app (it won't follow on its own)
+# prefer the connected app with REX_CLIENT's label (an update leaves a stale one)
+follow() {
+  local c=$REX_CLIENT id clients
+  clients=$(rex client ls --json 2>/dev/null)
+  if [[ -n "$c" && "$c" != client:* ]]; then
+    id=$(jq -r --arg l "$c" 'first(.clients[] | select(.info.label == $l and .connection_state == "connected") | .client_id) // empty' <<<"$clients")
+    c=${id:-$c}
+  fi
+  [[ -z "$c" ]] && c=$(jq -r '[.clients[] | select(.info.kind == "app" and .connection_state == "connected")] | if length == 1 then .[0].client_id else empty end' <<<"$clients")
+  [[ -n "$c" ]] && rex -C "$c" do session.select session_id="$1" window_id="$2" &>/dev/null
 }
 
-case "${action%%$'\t'*}" in
-  swap)
-    move_to "$current_window_id" "$selected_window_index"
-    move_to "$selected_window_id" "$current_window_index"
-    ;;
-  move)
-    move_to "$current_window_id" "$selected_window_index"
-    ;;
-esac
+selected=$(
+  list "$mode" | fzf "${fzf_opts[@]}" \
+    --header="$(header "$mode")" \
+    --bind "tab:transform($SELF --toggle),shift-tab:transform($SELF --toggle)" \
+    --preview "$SELF --preview {1} {3}"
+)
+[[ -z "$selected" ]] && exit 0
+IFS=$'\t' read -r kind target _ display <<<"$selected"
+
+if [[ $kind == move ]]; then
+  rex window move -s "$REX_BLOCK" "$current_window_id" --index "$target" >/dev/null &&
+    follow "$current_session" "$current_window_id"
+  exit 0
+fi
+
+if ! rex window move -s "$REX_BLOCK" "$current_window_id" --to "$target" --focus >/dev/null; then
+  echo "Couldn't move the tab to $display."
+  read -rsn1 -t 3
+  exit 1
+fi
+follow "$target" "$current_window_id"
